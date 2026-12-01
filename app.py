@@ -3,12 +3,13 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
 
 from backtest import last_played_week, played_weeks, risk_summary, summary
-from backtest_view import render_backtest_tab
 import espn_league
 from predict import OUT_STATUSES, predict
 
@@ -226,6 +227,15 @@ def show_player(r, FEATURES, lg):
 
 
 st.set_page_config(page_title="Fantasy Predictor", layout="wide")
+st.markdown("""
+<style>
+[data-testid="stMetric"] {background:#131c2e; border:1px solid #22304a; border-radius:12px; padding:12px 16px;}
+[data-testid="stMetricLabel"] p {font-size:0.8rem; letter-spacing:.04em; text-transform:uppercase; opacity:.75;}
+button[data-baseweb="tab"] {font-weight:600;}
+[data-testid="stExpander"] {border:1px solid #22304a; border-radius:10px;}
+h1, h2, h3 {letter-spacing:-0.01em;}
+</style>
+""", unsafe_allow_html=True)
 st.title("Fantasy Football Predictor")
 
 if st.sidebar.button("Reload predictions"):
@@ -272,6 +282,11 @@ elif META_FILE.exists():
     tt = json.loads(META_FILE.read_text()).get("trained_through")
     if tt:
         caption += f" | models trained through {tt[0]} week {tt[1]}"
+stamp_files = [DATA_FILE, Path("data/player_stats.parquet")]
+mtimes = [f.stat().st_mtime for f in stamp_files if f.exists()]
+if mtimes:
+    updated = datetime.fromtimestamp(max(mtimes), ZoneInfo("America/Chicago"))
+    caption += f" | data updated {updated:%b %d, %I:%M %p} CT"
 st.caption(caption)
 
 if "actual_pts" in df.columns and df.actual_pts.notna().sum() >= 5:
@@ -285,9 +300,8 @@ if "actual_pts" in df.columns and df.actual_pts.notna().sum() >= 5:
 
 saved = load_team()
 options = sorted(set(df.player_display_name) | set(saved))
-tab_team, tab_all, tab_risk, tab_injuries, tab_waiver, tab_trade, tab_bt = st.tabs(
-    ["My Team", "All Players", "Boom / Bust Watch", "Injury & Usage Shift Report", "Waiver Wire", "Trade Targets",
-     "Backtest Report"]
+tab_team, tab_match, tab_all, tab_risk, tab_injuries, tab_waiver, tab_trade = st.tabs(
+    ["My Team", "Matchup", "All Players", "Boom / Bust Watch", "Injury & Usage Shift Report", "Waiver Wire", "Trade Targets"]
 )
 
 
@@ -304,6 +318,119 @@ def player_expanders(mine):
             show_player(r, FEATURES, lg)
 
 
+LINEUP_ORDER = {"QB": 0, "TQB": 0, "RB": 1, "WR": 2, "TE": 3, "RB/WR": 4, "WR/TE": 4, "RB/WR/TE": 4, "OP": 5,
+                "K": 6, "D/ST": 7}
+
+
+def lineup_table(lineup, info, lock=True):
+    """One row per starter. `info` is a roster-with-predictions frame indexed by espn_name."""
+    rows = []
+    for slot, name, pts in sorted(lineup, key=lambda t: (LINEUP_ORDER.get(t[0], 9), -t[2])):
+        r = info.loc[name]
+        rows.append({"Slot": "FLEX" if slot == "RB/WR/TE" else slot,
+                     "Player": ("🔒 " if lock and is_protected(name) else "") + name,
+                     "Opp": r.get("opponent"), "Projected": round(pts, 1),
+                     "Scored": round(float(r.get("scored")), 1) if pd.notna(r.get("scored")) else None,
+                     "Boom %": round(float(r.get("p_boom")) * 100, 1) if pd.notna(r.get("p_boom")) else None,
+                     "Bust %": round(float(r.get("p_bust")) * 100, 1) if pd.notna(r.get("p_bust")) else None,
+                     "Status": r.get("injury_status"), "ESPN slot now": r.get("lineup_slot")})
+    return pd.DataFrame(rows)
+
+
+def _side(rp, slots):
+    """Best lineup for one team: {(slot, n): row dict}, plus totals."""
+    total, lineup = espn_league.best_lineup(rp, slots)
+    info = rp.set_index("espn_name")
+    seen, rows = {}, {}
+    for slot, name, pts in lineup:
+        seen[slot] = seen.get(slot, 0) + 1
+        r = info.loc[name]
+        status = str(r.get("injury_status")) if pd.notna(r.get("injury_status")) else "Active"
+        flag = " 🔴" if status in OUT_STATUSES else " 🟡" if status == "Questionable" else ""
+        scored = float(r.get("scored")) if pd.notna(r.get("scored")) else None
+        rows[(slot, seen[slot])] = {"name": name + flag, "proj": round(pts, 1), "scored": scored}
+    played = [v for v in rows.values() if v["scored"] is not None]
+    return {"total": total, "rows": rows, "info": info, "started": {n for _, n, _ in lineup},
+            "scored": sum(v["scored"] for v in played), "played": len(played), "n": len(rows)}
+
+
+def _team_header(col, name, record, side, color):
+    col.subheader(f":{color}[{name}]")
+    if record:
+        col.caption(f"Record {record}")
+    m1, m2 = col.columns(2)
+    m1.metric("Projected", f"{side['total']:.1f}")
+    m2.metric("Scored so far", f"{side['scored']:.1f}", f"{side['played']} of {side['n']} played", delta_color="off")
+
+
+def _bench(col, rp, side):
+    with col.expander("Bench"):
+        bench = rp[~rp.espn_name.isin(side["started"]) & rp.espn_pos.isin(espn_league.LINEUP_POSITIONS)]
+        cols = [c for c in ["espn_name", "espn_pos", "opponent", "predicted_pts", "scored", "injury_status"] if c in bench.columns]
+        st.dataframe(bench[cols].sort_values("predicted_pts", ascending=False, na_position="last")
+                     .rename(columns={"espn_name": "Player", "espn_pos": "Pos", "opponent": "Opp",
+                                      "predicted_pts": "Proj", "scored": "Scored", "injury_status": "Status"}),
+                     hide_index=True, use_container_width=True)
+
+
+def show_matchup(espn):
+    """Side-by-side: your best projected lineup against this week's opponent, aligned slot by slot."""
+    opp_name, week = espn.get("opponent_name"), espn.get("fantasy_week")
+    if not opp_name:
+        st.info("No opponent found for this week (bye week or the fantasy season is over).")
+        return
+    others = espn["others"]
+    opp_roster = others[others["team"] == opp_name].reset_index(drop=True) if not others.empty else pd.DataFrame()
+    if opp_roster.empty:
+        st.warning(f"Your opponent is **{opp_name}**, but their roster could not be loaded.")
+        return
+
+    slots = espn_league.lineup_slots(espn["counts"])
+    mine = espn_league.attach_predictions(espn["roster"], df)
+    theirs = espn_league.attach_predictions(opp_roster, df)
+    for rp in (mine, theirs):
+        rp["scored"] = espn_league.scored_this_week(rp)
+    me, them = _side(mine, slots), _side(theirs, slots)
+
+    st.subheader(f"Week {week} matchup" if week else "This week's matchup")
+    left, right = st.columns(2, gap="large")
+    _team_header(left, espn["team_name"], espn.get("my_record"), me, "green")
+    _team_header(right, opp_name, espn.get("opponent_record"), them, "orange")
+
+    margin = me["total"] - them["total"]
+    if abs(margin) < 0.05:
+        st.info("Projected to be a dead heat.")
+    elif margin > 0:
+        st.success(f"You're projected to win by {margin:.1f} points.")
+    else:
+        st.warning(f"You're projected to trail by {-margin:.1f} points.")
+
+    keys = sorted(set(me["rows"]) | set(them["rows"]), key=lambda k: (LINEUP_ORDER.get(k[0], 9), k[1]))
+    blank = {"name": "", "proj": None, "scored": None}
+    table = []
+    for k in keys:
+        a, b = me["rows"].get(k, blank), them["rows"].get(k, blank)
+        table.append({"You": a["name"], "Proj ": a["proj"], "Scored ": a["scored"],
+                      "Slot": "FLEX" if k[0] == "RB/WR/TE" else k[0],
+                      "Scored": b["scored"], "Proj": b["proj"], "Opponent": b["name"]})
+    def _winner(row):
+        out = [""] * len(row)
+        x, y = row["Proj "], row["Proj"]
+        if pd.notna(x) and pd.notna(y) and x != y:
+            out[list(row.index).index("Proj " if x > y else "Proj")] = "background-color: rgba(34,197,94,.28); font-weight: 600"
+        return out
+
+    styled = (pd.DataFrame(table).style.apply(_winner, axis=1)
+              .format({c: "{:.1f}" for c in ("Proj ", "Scored ", "Scored", "Proj")}, na_rep=""))
+    st.dataframe(styled, hide_index=True, use_container_width=True)
+    st.caption("Each side shows its best projected lineup under your league's slots, so the comparison is "
+               "apples to apples (your opponent may not actually start that lineup). 🔴 out, 🟡 questionable.")
+
+    bl, br = st.columns(2, gap="large")
+    _bench(bl, mine, me)
+    _bench(br, theirs, them)
+
+
 def show_espn_team(espn):
     roster, counts = espn["roster"], espn["counts"]
     slots = espn_league.lineup_slots(counts)
@@ -312,18 +439,7 @@ def show_espn_team(espn):
     total, lineup = espn_league.best_lineup(rp, slots)
     info = rp.set_index("espn_name")
     st.subheader(f"{espn['team_name']}: best lineup this week ({total:.1f} projected pts)")
-    rows = []
-    order = {"QB": 0, "TQB": 0, "RB": 1, "WR": 2, "TE": 3, "RB/WR": 4, "WR/TE": 4, "RB/WR/TE": 4, "OP": 5,
-             "K": 6, "D/ST": 7}
-    for slot, name, pts in sorted(lineup, key=lambda t: (order.get(t[0], 9), -t[2])):
-        r = info.loc[name]
-        rows.append({"Slot": "FLEX" if slot == "RB/WR/TE" else slot, "Player": ("🔒 " if is_protected(name) else "") + name,
-                     "Opp": r.get("opponent"), "Projected": round(pts, 1),
-                     "Scored": round(float(r.get("scored")), 1) if pd.notna(r.get("scored")) else None,
-                     "Boom %": round(float(r.get("p_boom")) * 100, 1) if pd.notna(r.get("p_boom")) else None,
-                     "Bust %": round(float(r.get("p_bust")) * 100, 1) if pd.notna(r.get("p_bust")) else None,
-                     "Status": r.get("injury_status"), "ESPN slot now": r.get("lineup_slot")})
-    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    st.dataframe(lineup_table(lineup, info), use_container_width=True, hide_index=True)
     got = [(n, float(info.loc[n, "scored"]), pts) for _, n, pts in lineup if pd.notna(info.loc[n, "scored"])]
     if got:
         scored_sum = sum(g[1] for g in got)
@@ -380,6 +496,16 @@ with tab_team:
         missing = sorted(set(picked) - set(df.player_display_name))
         if missing:
             st.warning("No prediction this week (bye, no recent games, or not in data): " + ", ".join(missing))
+
+
+with tab_match:
+    espn_data = st.session_state.get("espn")
+    if as_of:
+        st.info("The Matchup tab uses your live ESPN league, so it is hidden in backtest mode.")
+    elif not espn_data or espn_data.get("error"):
+        st.info("ESPN League is not connected. Check your .env credentials to view your matchup.")
+    else:
+        show_matchup(espn_data)
 
 
 with tab_all:
@@ -510,6 +636,3 @@ with tab_trade:
                 }).round(1), use_container_width=True, hide_index=True)
             st.caption("Every 1-for-1 swap is scored by how it changes each team's best projected lineup this "
                        "week (flex included). Protected players are never offered.")
-
-with tab_bt:
-    render_backtest_tab()

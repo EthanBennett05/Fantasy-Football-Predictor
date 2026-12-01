@@ -1,0 +1,8 @@
+# Put this file at  .streamlit/config.toml  (next to app.py). Restart Streamlit after changing it.
+[theme]
+base = "dark"
+primaryColor = "#22c55e"            # accent: buttons, selected tab, sliders, progress bars
+backgroundColor = "#0b1220"         # page
+secondaryBackgroundColor = "#131c2e" # sidebar, cards, tables
+textColor = "#e6edf7"
+font = "sans serif"

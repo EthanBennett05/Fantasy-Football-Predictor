@@ -171,6 +171,32 @@ def fetch_league_frames(league_id=None, year=None, espn_s2=None, swid=None):
         my_team = next((t for t in league.teams if t.team_id == target_team_id), league.teams[0])
         team_name = my_team.team_name
 
+        # This week's fantasy opponent (ESPN keeps your schedule as a list of Team objects, one per week)
+        week = getattr(league, "current_week", None)
+        opp_team = None
+        try:
+            sched = my_team.schedule
+            if week and 1 <= week <= len(sched):
+                opp_team = sched[week - 1]
+        except Exception:
+            opp_team = None
+        if opp_team is None and week:  # fallback: look the matchup up in the box scores
+            try:
+                for bs in league.box_scores(week):
+                    home, away = getattr(bs, "home_team", None), getattr(bs, "away_team", None)
+                    if getattr(home, "team_id", None) == my_team.team_id:
+                        opp_team = away
+                    elif getattr(away, "team_id", None) == my_team.team_id:
+                        opp_team = home
+                    if opp_team is not None:
+                        break
+            except Exception:
+                opp_team = None
+        opp_name = getattr(opp_team, "team_name", None)
+        opp_record = (f"{opp_team.wins}-{opp_team.losses}"
+                      + (f"-{opp_team.ties}" if getattr(opp_team, "ties", 0) else "")) if opp_team is not None else None
+        my_record = f"{my_team.wins}-{my_team.losses}" + (f"-{my_team.ties}" if getattr(my_team, "ties", 0) else "")
+
         raw_counts = getattr(league.settings, "position_slot_counts", {})
         counts = {k: v for k, v in raw_counts.items() if k not in ["BE", "BENCH", "IR"] and v > 0}
         if not counts:
@@ -216,6 +242,10 @@ def fetch_league_frames(league_id=None, year=None, espn_s2=None, swid=None):
 
         return {
             "team_name": team_name,
+            "fantasy_week": week,
+            "my_record": my_record,
+            "opponent_name": opp_name,
+            "opponent_record": opp_record,
             "roster": roster_df,
             "fa": fa_df,
             "others": others_df,
@@ -227,6 +257,10 @@ def fetch_league_frames(league_id=None, year=None, espn_s2=None, swid=None):
         print(f"ESPN API Connection Error: {e}")
         return {
             "team_name": "My ESPN Team",
+            "fantasy_week": None,
+            "my_record": None,
+            "opponent_name": None,
+            "opponent_record": None,
             "roster": pd.DataFrame(),
             "fa": pd.DataFrame(),
             "others": pd.DataFrame(),
