@@ -12,6 +12,7 @@ import streamlit as st
 from backtest import last_played_week, played_weeks, risk_summary, summary
 import espn_league
 from predict import OUT_STATUSES, predict
+import guessing_game
 
 TEAM_FILE = Path("data/my_team.json")
 META_FILE = Path("models/meta.json")
@@ -300,8 +301,8 @@ if "actual_pts" in df.columns and df.actual_pts.notna().sum() >= 5:
 
 saved = load_team()
 options = sorted(set(df.player_display_name) | set(saved))
-tab_team, tab_match, tab_all, tab_risk, tab_injuries, tab_waiver, tab_trade = st.tabs(
-    ["My Team", "Matchup", "All Players", "Boom / Bust Watch", "Injury & Usage Shift Report", "Waiver Wire", "Trade Targets"]
+tab_team, tab_match, tab_all, tab_risk, tab_injuries, tab_waiver, tab_trade, tab_guessing_game = st.tabs(
+    ["My Team", "Matchup", "All Players", "Boom / Bust Watch", "Injury & Usage Shift Report", "Waiver Wire", "Trade Targets", "Guess Who?"]
 )
 
 
@@ -636,3 +637,5 @@ with tab_trade:
                 }).round(1), use_container_width=True, hide_index=True)
             st.caption("Every 1-for-1 swap is scored by how it changes each team's best projected lineup this "
                        "week (flex included). Protected players are never offered.")
+with tab_guessing_game:
+    guessing_game.render()

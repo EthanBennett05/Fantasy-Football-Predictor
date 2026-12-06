@@ -1,7 +1,15 @@
+import os
+from contextlib import contextmanager
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
-from pathlib import Path
 import nflreadpy as nfl
+
+try:
+    import fcntl
+except ImportError:  # Windows: no locking, everything else still works
+    fcntl = None
 
 SEASONS = list(range(2018, 2027))
 TARGET = "fantasy_points_ppr"
@@ -10,6 +18,30 @@ SKILL = ["QB", "RB", "WR", "TE"]
 
 def col(df, name):
     return df[name].fillna(0) if name in df.columns else 0
+
+
+def save_parquet(df, path):
+    """Write to a temp file, then swap it in, so readers never see a half-written file."""
+    tmp = f"{path}.tmp"
+    df.to_parquet(tmp)
+    os.replace(tmp, path)
+
+
+@contextmanager
+def refresh_lock():
+    """Yields True if this process may refresh, False if another data.py run is already going."""
+    Path("data").mkdir(exist_ok=True)
+    f = open("data/.refresh.lock", "w")
+    try:
+        if fcntl:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+                return
+        yield True
+    finally:
+        f.close()  # closing the file also releases the lock
 
 
 def kicker_points(k):
@@ -138,7 +170,7 @@ def fetch_expected_points():
 def fetch_injuries():
     try:
         injuries = nfl.load_injuries([SEASONS[-1]]).to_pandas()
-        injuries.to_parquet("data/injuries.parquet")
+        save_parquet(injuries, "data/injuries.parquet")
         print("Updated injury reports saved.")
     except Exception as e:
         print("Injury data download failed:", repr(e))
@@ -152,7 +184,7 @@ def fetch_depth_charts():
         dc = dc.sort_values("dt").groupby("gsis_id").tail(1)
         dc["depth"] = dc.pos_abb + dc.pos_rank.astype("Int64").astype(str)
         dc = dc.rename(columns={"gsis_id": "player_id"})[["player_id", "depth"]]
-        dc.to_parquet("data/depth_charts.parquet")
+        save_parquet(dc, "data/depth_charts.parquet")
         print("Depth chart rows:", len(dc))
     except Exception as e:
         print("Depth chart download failed (app will skip it):", repr(e))
@@ -186,8 +218,8 @@ def load():
     dst = dst_rows(raw, sched)
 
     stats = pd.concat([skill, kick, dst], ignore_index=True)
-    stats.to_parquet("data/player_stats.parquet")
-    sched.to_parquet("data/schedules.parquet")
+    save_parquet(stats, "data/player_stats.parquet")
+    save_parquet(sched, "data/schedules.parquet")
 
     fetch_depth_charts()
     fetch_injuries()
@@ -195,6 +227,10 @@ def load():
 
 
 if __name__ == "__main__":
-    s = load()
-    print("Player stats dataset shape:", s.shape)
-    print(s.groupby("position")[TARGET].agg(["count", "mean"]).round(2))
+    with refresh_lock() as got_lock:
+        if not got_lock:
+            print("Another data.py refresh is already running; skipping this one.")
+        else:
+            s = load()
+            print("Player stats dataset shape:", s.shape)
+            print(s.groupby("position")[TARGET].agg(["count", "mean"]).round(2))
