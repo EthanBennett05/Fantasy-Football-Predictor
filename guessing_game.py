@@ -1,10 +1,12 @@
 """Two games built from real past weeks: Head to Head (with leaderboard) and a Wordle-style Guess the Player.
 
-Everything heavy is built ONCE per server process and shared by all visitors (cache_resource).
-The UI is a fragment, so clicks in the game rerun only the game, not the rest of the app.
+Everything heavy is built once per data file and shared by all visitors (cache_resource keyed on the
+parquet's modified time, so a scheduled refresh is picked up automatically). The UI is a fragment, so
+clicks in the game rerun only the game, not the rest of the app.
 """
 import html
 import random
+from pathlib import Path
 
 import pandas as pd
 import pyarrow.parquet as pq
@@ -43,7 +45,7 @@ def norm_team(t):
     return TEAM_ALIAS.get(t, t)
 
 
-# ------------------------------------------------------------ data (built once, shared)
+# ------------------------------------------------------------ data (rebuilt only when the data file changes)
 
 def build_pool(seasons=1, min_games=8):
     want = (["player_id", "player_display_name", "position", "team", "opponent_team", "season", "week", TARGET]
@@ -71,10 +73,22 @@ def build_pool(seasons=1, min_games=8):
     return s[base + extra].reset_index(drop=True)
 
 
-@st.cache_resource(ttl=6 * 3600, show_spinner="Loading game data...")
+def _data_version():
+    try:
+        return Path(PATH).stat().st_mtime_ns
+    except FileNotFoundError:
+        return 0
+
+
 def game_index():
+    """Rebuilt automatically when the scheduled refresh replaces the parquet file."""
+    return _build_index(_data_version())
+
+
+@st.cache_resource(show_spinner="Loading game data...", max_entries=2)
+def _build_index(version):
     """Precomputed lookup tables, so picking a round is a couple of random.choice() calls.
-    Shared across visitors and read-only: never modify these dicts."""
+    Shared across visitors and read-only: never modify these dicts. `version` only keys the cache."""
     recs = build_pool().to_dict("records")
     weeks = {}
     for r in recs:
@@ -257,7 +271,8 @@ def _conf(div):
 
 def _feedback(name, answer):
     """Compare a guessed player with the mystery player's game. Same season for both, so it is apples to apples.
-    Team: green = same team, yellow = same division or conference. Division: green = same, yellow = same conference."""
+    Team: green = same team, yellow = different team in the same division. Division: green = same,
+    yellow = different division in the same conference."""
     g = _profile(name, answer["season"])
     gt, at = norm_team(g["team"]), norm_team(answer["team"])
     gd, ad = DIVISION.get(gt, "?"), DIVISION.get(at, "?")
@@ -266,7 +281,7 @@ def _feedback(name, answer):
     diff = float(answer["avg"]) - g["avg"]
     fb = {
         "name": name, "team": gt, "div": gd, "pos": g["position"], "avg": g["avg"],
-        "team_s": "ok" if gt == at else "near" if (same_div) else "no",
+        "team_s": "ok" if gt == at else "near" if same_div else "no",
         "div_s": "ok" if same_div else "near" if same_conf else "no",
         "pos_s": "ok" if g["position"] == answer["position"] else "no",
         "avg_dir": "ok" if abs(diff) <= AVG_CLOSE else ("up" if diff > 0 else "down"),
@@ -335,8 +350,8 @@ def guess_player():
     st.subheader(f"Who had this game in {r['season']} Week {r['week']}?")
     st.markdown(f"### {r['pts']:.1f} PPR points")
     st.markdown(_stat_line(r))
-    st.caption("Green = exact match, red = miss. Yellow = close: for Team, a different team in the same division "
-               "or conference; for Division, a different division in the same conference. In Avg pts, ⬆ means "
+    st.caption("Green = exact match, red = miss. Yellow = close: for Team, a different team in the same division; "
+               "for Division, a different division in the same conference. In Avg pts, ⬆ means "
                "the mystery player's season average is higher than your guess, ⬇ means lower (✓ = within half a "
                f"point). Win in 1 guess for {MAX_GUESSES} points, down to 1 point for the last guess.")
 

@@ -2,7 +2,6 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -17,7 +16,7 @@ import guessing_game
 TEAM_FILE = Path("data/my_team.json")
 META_FILE = Path("models/meta.json")
 PROTECT_FILE = Path("data/untouchables.json")
-DATA_FILE = Path("data/raw_stats.csv")  # Sentinel file used to gauge data freshness
+DATA_FILE = Path("data/player_stats.parquet")  # written by data.py; its modified time is the data "version"
 DEFAULT_PROTECTED = ["Jahmyr Gibbs", "Trey McBride"]
 
 NAMES = {
@@ -58,17 +57,22 @@ NAMES = {
 N_SLOTS = {"QB": 1, "RB": 2, "WR": 3, "TE": 2}
 
 
-def ensure_fresh_data():
-    """Run data.py automatically using current python environment if data is missing or older than 12 hours."""
-    twelve_hours_ago = time.time() - (12 * 3600)
+def data_version():
+    """Changes whenever data.py replaces the parquet (scheduled run or the manual button)."""
+    try:
+        return DATA_FILE.stat().st_mtime_ns
+    except FileNotFoundError:
+        return 0
 
-    if not DATA_FILE.exists() or DATA_FILE.stat().st_mtime < twelve_hours_ago:
-        with st.spinner("Fetching latest NFL stats and updating boxscores (running data.py)..."):
-            try:
-                subprocess.run([sys.executable, "data.py"], check=True)
-                st.sidebar.success("NFL data refreshed!")
-            except Exception as e:
-                st.sidebar.error(f"Auto-update via data.py failed: {e}")
+
+def refresh_data_now():
+    """Manual refresh. data.py has its own lock, so this won't collide with a scheduled run in progress."""
+    with st.spinner("Fetching latest NFL stats (running data.py)..."):
+        try:
+            subprocess.run([sys.executable, "data.py"], check=True)
+            st.sidebar.success("NFL data refreshed!")
+        except Exception as e:
+            st.sidebar.error(f"data.py failed: {e}")
 
 
 def load_team():
@@ -94,8 +98,9 @@ def is_protected(name):
     return espn_league.norm_name(name) in keys
 
 
-@st.cache_data(ttl=3600, show_spinner="Building features and predictions (retrains if data changed)...")
-def get_predictions(as_of=None):
+@st.cache_data(max_entries=4, show_spinner="Building features and predictions (retrains if data changed)...")
+def get_predictions(as_of=None, version=0):
+    # `version` is only here so a new data file produces a new cache entry
     return predict(as_of=as_of)
 
 
@@ -172,7 +177,7 @@ def show_kdst(r):
         t = pd.DataFrame([{"Factor": NAMES.get(f, f), "Value": round(v, 2), "Impact (pts)": c} for f, v, c in d])
         st.markdown(f"**Why {r.predicted_pts} pts?** The model starts at {r.c_base:.1f} (average for the position) "
                     "and the biggest factors adjust it (exact SHAP values; smaller ones are left out):")
-        st.dataframe(t, hide_index=True, use_container_width=True)
+        st.dataframe(t, hide_index=True, width="stretch")
         st.bar_chart(t.set_index("Factor")["Impact (pts)"])
 
 
@@ -205,7 +210,7 @@ def show_player(r, FEATURES, lg):
             "League avg": round(lg.loc[r.position, f"opp_s{k}"], 1) if r.position in lg.index and pd.notna(lg.loc[r.position, f"opp_s{k}"]) else None,
             "Toughness rank (1 = toughest)": r.get(f"opp_s{k}_rank"),
         })
-    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
 
     e = pd.DataFrame([
         {"Factor": NAMES.get(f, f), "Value": r[f], "Impact (pts)": r["c_" + f]}
@@ -220,7 +225,7 @@ def show_player(r, FEATURES, lg):
         show = e.copy()
         show["Value"] = show["Value"].astype(float).round(2)
         show["Impact (pts)"] = show["Impact (pts)"].astype(float).round(2)
-        st.dataframe(show, hide_index=True, use_container_width=True)
+        st.dataframe(show, hide_index=True, width="stretch")
         st.bar_chart(e.set_index("Factor")["Impact (pts)"])
 
     st.markdown("**Boom / bust odds**")
@@ -243,6 +248,10 @@ if st.sidebar.button("Reload predictions"):
     st.cache_data.clear()
     st.rerun()
 
+if st.sidebar.button("Refresh NFL data now"):
+    refresh_data_now()
+st.sidebar.caption("NFL data refreshes automatically on a schedule.")
+
 st.sidebar.markdown("### Mode")
 mode = st.sidebar.radio("Run as", ["Live (next week)", "Backtest (a past week)"], label_visibility="collapsed")
 as_of = None
@@ -252,8 +261,6 @@ if mode.startswith("Backtest"):
     bt_week = st.sidebar.selectbox("Week to predict as if it hadn't happened", weeks, index=0)
     as_of = (bt_season, int(bt_week))
     st.sidebar.caption("Retrains on games before that week only, so it takes a bit the first time.")
-else:
-    ensure_fresh_data()
 
 if not as_of:
     st.sidebar.markdown("### ESPN league")
@@ -274,7 +281,7 @@ if not as_of:
             st.session_state.pop("espn", None)
             st.rerun()
 
-df, season, week, FEATURES, lg = get_predictions(as_of)
+df, season, week, FEATURES, lg = get_predictions(as_of, data_version())
 caption = f"Predictions for {season} Week {week} (PPR)"
 if as_of:
     caption = (f"BACKTEST: {season} Week {week} predicted using only earlier games; "
@@ -283,21 +290,19 @@ elif META_FILE.exists():
     tt = json.loads(META_FILE.read_text()).get("trained_through")
     if tt:
         caption += f" | models trained through {tt[0]} week {tt[1]}"
-stamp_files = [DATA_FILE, Path("data/player_stats.parquet")]
-mtimes = [f.stat().st_mtime for f in stamp_files if f.exists()]
-if mtimes:
-    updated = datetime.fromtimestamp(max(mtimes), ZoneInfo("America/Chicago"))
+if DATA_FILE.exists():
+    updated = datetime.fromtimestamp(DATA_FILE.stat().st_mtime, ZoneInfo("America/Chicago"))
     caption += f" | data updated {updated:%b %d, %I:%M %p} CT"
 st.caption(caption)
 
 if "actual_pts" in df.columns and df.actual_pts.notna().sum() >= 5:
     with st.expander("How the model did this week (vs simple baselines)" if as_of
                      else "How the model is doing so far this week (players who have played)", expanded=bool(as_of)):
-        st.dataframe(summary(df), hide_index=True, use_container_width=True)
+        st.dataframe(summary(df), hide_index=True, width="stretch")
         st.caption("MAE = average points off. A single week is noisy: use `python backtest.py 2026 4-7` for several.")
         risk = risk_summary(df)
         if not risk.empty:
-            st.dataframe(risk, hide_index=True, use_container_width=True)
+            st.dataframe(risk, hide_index=True, width="stretch")
 
 saved = load_team()
 options = sorted(set(df.player_display_name) | set(saved))
@@ -371,7 +376,7 @@ def _bench(col, rp, side):
         st.dataframe(bench[cols].sort_values("predicted_pts", ascending=False, na_position="last")
                      .rename(columns={"espn_name": "Player", "espn_pos": "Pos", "opponent": "Opp",
                                       "predicted_pts": "Proj", "scored": "Scored", "injury_status": "Status"}),
-                     hide_index=True, use_container_width=True)
+                     hide_index=True, width="stretch")
 
 
 def show_matchup(espn):
@@ -414,6 +419,7 @@ def show_matchup(espn):
         table.append({"You": a["name"], "Proj ": a["proj"], "Scored ": a["scored"],
                       "Slot": "FLEX" if k[0] == "RB/WR/TE" else k[0],
                       "Scored": b["scored"], "Proj": b["proj"], "Opponent": b["name"]})
+
     def _winner(row):
         out = [""] * len(row)
         x, y = row["Proj "], row["Proj"]
@@ -423,7 +429,7 @@ def show_matchup(espn):
 
     styled = (pd.DataFrame(table).style.apply(_winner, axis=1)
               .format({c: "{:.1f}" for c in ("Proj ", "Scored ", "Scored", "Proj")}, na_rep=""))
-    st.dataframe(styled, hide_index=True, use_container_width=True)
+    st.dataframe(styled, hide_index=True, width="stretch")
     st.caption("Each side shows its best projected lineup under your league's slots, so the comparison is "
                "apples to apples (your opponent may not actually start that lineup). 🔴 out, 🟡 questionable.")
 
@@ -440,7 +446,7 @@ def show_espn_team(espn):
     total, lineup = espn_league.best_lineup(rp, slots)
     info = rp.set_index("espn_name")
     st.subheader(f"{espn['team_name']}: best lineup this week ({total:.1f} projected pts)")
-    st.dataframe(lineup_table(lineup, info), use_container_width=True, hide_index=True)
+    st.dataframe(lineup_table(lineup, info), width="stretch", hide_index=True)
     got = [(n, float(info.loc[n, "scored"]), pts) for _, n, pts in lineup if pd.notna(info.loc[n, "scored"])]
     if got:
         scored_sum = sum(g[1] for g in got)
@@ -454,7 +460,7 @@ def show_espn_team(espn):
         st.markdown("**Bench**")
         bc = [c for c in ["espn_name", "espn_pos", "nfl_team", "opponent", "predicted_pts", "scored", "injury_status"] if c in bench.columns]
         st.dataframe(bench[bc].sort_values("predicted_pts", ascending=False, na_position="last"),
-                     use_container_width=True, hide_index=True)
+                     width="stretch", hide_index=True)
 
     mine, unmatched = espn_league.roster_rows(roster, df)
     inactive = mine[mine["injury_status"].isin(OUT_STATUSES)] if "injury_status" in mine.columns else pd.DataFrame()
@@ -528,7 +534,7 @@ with tab_all:
 
     cols = ["player_display_name", "position", "team", "opponent", "depth", "injury_status",
             "elevated_role", "predicted_pts", "scored", "bust-case pts", "boom-case pts", "boom %", "bust %"]
-    st.dataframe(view[[c for c in cols if c in view.columns]].head(50), use_container_width=True, hide_index=True)
+    st.dataframe(view[[c for c in cols if c in view.columns]].head(50), width="stretch", hide_index=True)
 
 with tab_risk:
     st.caption("Probabilities for players averaging 8+ points. Base rates are low (roughly 3-7% per game), "
@@ -544,11 +550,11 @@ with tab_risk:
     with left:
         st.subheader("Highest boom chance")
         st.dataframe(risk.sort_values("p_boom", ascending=False)[rc + ["boom %", "boom-case pts"]].head(15),
-                     use_container_width=True, hide_index=True)
+                     width="stretch", hide_index=True)
     with right:
         st.subheader("Highest bust risk")
         st.dataframe(risk.sort_values("p_bust", ascending=False)[rc + ["bust %", "bust-case pts"]].head(15),
-                     use_container_width=True, hide_index=True)
+                     width="stretch", hide_index=True)
 
 with tab_injuries:
     st.subheader("Players Ruled Out / Inactive")
@@ -557,7 +563,7 @@ with tab_injuries:
         st.info("No major injuries reported for upcoming games.")
     else:
         st.dataframe(outs[["player_display_name", "position", "team", "opponent", "injury_status"]],
-                     use_container_width=True, hide_index=True)
+                     width="stretch", hide_index=True)
 
     st.subheader("Promoted Backups & Elevated Roles")
     elevated = df[df["elevated_role"].fillna(False).astype(bool)] if "elevated_role" in df.columns else pd.DataFrame()
@@ -566,7 +572,7 @@ with tab_injuries:
     else:
         ec = [c for c in ["player_display_name", "position", "team", "opponent", "predicted_pts",
                           "vac_targets_pos", "vac_carries_pos"] if c in elevated.columns]
-        st.dataframe(elevated[ec].round(1), use_container_width=True, hide_index=True)
+        st.dataframe(elevated[ec].round(1), width="stretch", hide_index=True)
 
 with tab_waiver:
     espn_data = st.session_state.get("espn")
@@ -592,7 +598,7 @@ with tab_waiver:
             "actual_pts": "Scored this week", "lineup_gain": "Lineup gain", "would_bench": "Would bench",
             "elevated_role": "Elevated role", "injury_status": "Status", "percent_owned": "% owned (ESPN)",
         })
-        st.dataframe(out.round(1).head(40), use_container_width=True, hide_index=True)
+        st.dataframe(out.round(1).head(40), width="stretch", hide_index=True)
         st.caption("'Lineup gain' is the change in your best projected lineup if you added the player "
                    "(flex slot included); 0 means he would not start this week.")
 
@@ -600,7 +606,7 @@ with tab_waiver:
         if not no_proj.empty:
             with st.expander(f"{len(no_proj)} free agents with no projection (bye week, no recent games, or name mismatch)"):
                 st.dataframe(no_proj[["espn_name", "espn_pos", "nfl_team", "percent_owned"]],
-                             use_container_width=True, hide_index=True)
+                             width="stretch", hide_index=True)
 
 with tab_trade:
     espn_data = st.session_state.get("espn")
@@ -634,8 +640,9 @@ with tab_trade:
                     "team": "Their team", "get": "You get", "get_pos": "Pos", "get_pts": "Their proj.",
                     "give": "You give", "give_pos": "Pos ", "give_pts": "Your proj.",
                     "my_gain": "Your lineup gain", "their_change": "Their lineup change",
-                }).round(1), use_container_width=True, hide_index=True)
+                }).round(1), width="stretch", hide_index=True)
             st.caption("Every 1-for-1 swap is scored by how it changes each team's best projected lineup this "
                        "week (flex included). Protected players are never offered.")
+
 with tab_guessing_game:
     guessing_game.render()
